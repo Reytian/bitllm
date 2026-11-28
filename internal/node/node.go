@@ -94,6 +94,10 @@ type Config struct {
 	Open             bool                   // serve uninvited nodes like members (any free slot, quota per node)
 	Allow            map[peer.ID]bool       // if set, serve only these peers (like members), and refuse every other peer
 	Deny             map[peer.ID]bool       // peers refused outright, before any quota or slot is considered
+	Probation        time.Duration          // an uninvited id is on probation (served like a throttled one) at least this long; 0 = off
+	ProbationCredits int64                  // and until it has used this many credits on probation
+	GraduationsDaily int                    // most ids that may leave probation per UTC day; 0 = no limit
+	ThrottleSlots    int                    // slots all throttled and probation peers may hold together; 0 = concurrency/6, at least 1
 	AttributionLog   bool                   // append the node id and address behind each receipt pseudonym to attribution.jsonl
 	OpenSlots        int                    // most slots uninvited nodes may hold on an open server; 0 = half
 	OpenDaily        int64                  // credits all uninvited nodes together may use per UTC day on an open server; 0 = no limit
@@ -192,12 +196,16 @@ type Node struct {
 
 	// qmu guards the serving slots and the queue: inflight, openInflight,
 	// peerSlots and waiters are changed under it (queue.go).
-	qmu           sync.Mutex
-	peerSlots     map[peer.ID]int32
-	waiters       []*waiter
-	svc           atomic.Int64 // average job duration in ns, for the queue's ETA
-	refused       refusals     // why this server refused requests, for /status
-	attributionMu sync.Mutex   // serializes appends to and rotation of attribution.jsonl
+	qmu              sync.Mutex
+	peerSlots        map[peer.ID]int32
+	throttleInflight int32 // slots held by throttled and probation peers, under qmu
+	waiters          []*waiter
+	svc              atomic.Int64 // average job duration in ns, for the queue's ETA
+	refused          refusals     // why this server refused requests, for /status
+	attributionMu    sync.Mutex   // serializes appends to and rotation of attribution.jsonl
+	denyFile         denyFile     // deny.txt, reread when it changes
+	throttleFile     throttleFile // throttle.txt, reread when it changes
+	rep              reputation   // firstseen.json: probation and graduation
 
 	started time.Time // when this node came up, shown by GET /status
 
@@ -440,6 +448,10 @@ func New(ctx context.Context, cfg Config) (*Node, error) {
 	if cfg.NewDaily > 0 {
 		n.seen = openFirstSeen(filepath.Join(cfg.DataDir, "seen.json"))
 		n.closers = append(n.closers, func() { n.seen.Close() })
+	}
+	if cfg.Probation > 0 {
+		// firstseen.json saves at most every 30s; write what is left on stop.
+		n.closers = append(n.closers, func() { n.repFlush() })
 	}
 	if n.receipts, err = receipts.Open(filepath.Join(cfg.DataDir, "receipts.jsonl"), key, n.host.ID(), n.receiptSeed); err != nil {
 		return nil, err

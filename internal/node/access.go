@@ -94,6 +94,7 @@ func (n *Node) accountOf(p peer.ID) string {
 // The three access rules, as the server applies them to a request from remote.
 const (
 	msgBusy       = "busy"
+	msgProbation  = ": this server limits a new node for its first hours here; it speeds up after a few hours of normal use. Members and contributors are not limited"
 	msgQueueFull  = "busy: the queue for this server is full right now. Another server may still answer; retry in a moment"
 	msgNotAllowed = "not allowed: this server serves only the peers its owner listed with --allow"
 	msgDenied     = "not allowed: this server declines requests from this peer"
@@ -104,12 +105,14 @@ const (
 
 // ticket is a taken serving slot and what the job will be charged to.
 type ticket struct {
-	peer     peer.ID
-	key      string    // daily quota key, "" when not counted (contributors, no limit)
-	limit    int64     // daily limit for key, 0 = none
-	reserved int64     // credits held against limit until the job ends
-	open     bool      // an uninvited node served because the server is --open
-	start    time.Time // when the job took its slot, for the service-time average
+	peer      peer.ID
+	key       string    // daily quota key, "" when not counted (contributors, no limit)
+	limit     int64     // daily limit for key, 0 = none
+	reserved  int64     // credits held against limit until the job ends
+	open      bool      // an uninvited node served because the server is --open
+	throttle  bool      // holds one of the shared throttled slots
+	probation bool      // the peer is on probation: credits count toward graduation
+	start     time.Time // when the job took its slot, for the service-time average
 
 	// An open job is also charged to the shared pool every uninvited node
 	// draws on, so the pool bounds the server however many ids ask.
@@ -137,16 +140,18 @@ func (n *Node) openSlots() int32 {
 // refusals counts why this server said no, for GET /status and GET /queue.
 // It is a small diagnostic, not policy: nothing reads it to decide anything.
 type refusals struct {
-	busy, queue, quota, allow, deny atomic.Int64
+	busy, queue, quota, allow, deny, throttled, probation atomic.Int64
 }
 
 func (r *refusals) snapshot() map[string]int64 {
 	return map[string]int64{
-		"busy":  r.busy.Load(),
-		"queue": r.queue.Load(),
-		"quota": r.quota.Load(),
-		"allow": r.allow.Load(),
-		"deny":  r.deny.Load(),
+		"busy":      r.busy.Load(),
+		"queue":     r.queue.Load(),
+		"quota":     r.quota.Load(),
+		"allow":     r.allow.Load(),
+		"deny":      r.deny.Load(),
+		"throttled": r.throttled.Load(),
+		"probation": r.probation.Load(),
 	}
 }
 
@@ -162,7 +167,11 @@ func notAllowedText(remote peer.ID) string {
 // amount is the worst case the job may cost in credits, reserved against the
 // daily quota until it ends.
 func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Duration, amount int64) (status int, msg string, a admission) {
-	if n.cfg.Deny[remote] {
+	return n.admitWithAddr(remote, "", model, now, wait, amount)
+}
+
+func (n *Node) admitWithAddr(remote peer.ID, addr, model string, now time.Time, wait time.Duration, amount int64) (status int, msg string, a admission) {
+	if n.cfg.Deny[remote] || n.fileDenied(remote, addr) {
 		n.refused.deny.Add(1)
 		return 403, msgDenied, a
 	}
@@ -184,8 +193,17 @@ func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Dura
 	// pool for all of them lasts. Peer ids are free, so the per-node quota
 	// alone would not bound it.
 	open := !member && n.cfg.Open && n.quota.Room(openPool, n.cfg.OpenDaily, now) > 0
+	thRule, throttled := n.fileThrottled(remote, addr)
+	probation := false
+	if !throttled && !member && n.cfg.Probation > 0 && n.onProbation(remote, now) {
+		throttled, probation = true, true
+		thRule = throttleRule{slots: 2, daily: n.cfg.FreeDaily}
+		n.refused.probation.Add(1)
+	}
 	class := classMember
 	switch {
+	case throttled:
+		class = classThrottled
 	case contributor:
 		class = classContributor
 	case member:
@@ -197,8 +215,9 @@ func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Dura
 	}
 	// What the job is charged to. A contributor is never charged; an
 	// uninvited node on an open server shares one pool; anyone else pays
-	// against their account, or its node id when it has none.
-	t := ticket{peer: remote, open: open, limit: n.cfg.FreeDaily, poolLimit: n.cfg.OpenDaily, start: now}
+	// against their account, or its node id when it has none. A throttled
+	// peer is always charged per node against its reduced daily cap.
+	t := ticket{peer: remote, open: open, throttle: class == classThrottled, probation: probation, limit: n.cfg.FreeDaily, poolLimit: n.cfg.OpenDaily, start: now}
 	if !member && n.seen != nil && n.seen.isNew(remote, now) {
 		// A node id costs nothing, so a new one gets less until it has been
 		// around a day.
@@ -210,7 +229,20 @@ func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Dura
 		n.refused.quota.Add(1)
 		return 429, n.quotaMsg(msgPoolSpent), a
 	}
+	peerCap := int32(0)
+	peerQueueCap := maxPerPeerQueue
 	switch {
+	case throttled:
+		t.key = "node:" + remote.String()
+		t.limit = thRule.daily
+		if t.limit <= 0 {
+			t.limit = defaultThrottleDaily(n.cfg.FreeDaily)
+		}
+		peerCap = min(max(thRule.slots, 1), n.perPeerSlots())
+		peerQueueCap = 1
+		if probation {
+			peerQueueCap = 4 // agent clients send several requests at once
+		}
 	case class == classContributor:
 	case class == classOpen:
 		// Charged per node as well as to the shared pool, so one id cannot
@@ -228,6 +260,9 @@ func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Dura
 	reserved, ok := n.quota.Take(t.key, amount, t.limit, now)
 	if !ok {
 		n.refused.quota.Add(1)
+		if throttled {
+			n.refused.throttled.Add(1)
+		}
 		return 429, n.quotaMsg(msgQuotaSpent), a
 	}
 	t.reserved = reserved
@@ -238,7 +273,7 @@ func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Dura
 	// Grant whoever already waits and fits, so a new request cannot take
 	// the slot a queued one was about to get. After this no waiter fits.
 	n.dispatchLocked()
-	if n.tryTakeLocked(remote, class) {
+	if n.tryTakeLocked(remote, class, open, peerCap) {
 		n.qmu.Unlock()
 		return 0, "", admission{t: t}
 	}
@@ -250,14 +285,20 @@ func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Dura
 			n.quota.Drop(openPool, t.poolReserved, now)
 		}
 		n.refused.busy.Add(1)
+		if throttled {
+			n.refused.throttled.Add(1)
+		}
 		if class == classIdle || spent {
 			return 429, msgUninvited, a
+		}
+		if probation {
+			return 429, msgBusy + msgProbation, a
 		}
 		return 429, msgBusy, a
 	}
 	w := &waiter{peer: remote, model: model, class: class, at: now,
 		key: t.key, limit: t.limit, amount: amount, open: open, pool: t.poolLimit,
-		acct: account, ready: make(chan struct{})}
+		acct: account, maxSlots: peerCap, maxQ: peerQueueCap, ready: make(chan struct{})}
 	w.t = t
 	victim := n.evictForLocked(w)
 	if !n.enqueueLocked(w) {
@@ -267,6 +308,9 @@ func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Dura
 			n.quota.Drop(openPool, t.poolReserved, now)
 		}
 		n.refused.queue.Add(1)
+		if throttled {
+			n.refused.throttled.Add(1)
+		}
 		return 429, msgQueueFull, a
 	}
 	n.dispatchLocked()
@@ -274,6 +318,9 @@ func (n *Node) admit(remote peer.ID, model string, now time.Time, wait time.Dura
 	if victim != nil {
 		n.dropReservation(victim, now)
 		n.refused.queue.Add(1)
+		if victim.class == classThrottled {
+			n.refused.throttled.Add(1)
+		}
 	}
 	return 202, "", admission{w: w}
 }
@@ -287,6 +334,9 @@ func (n *Node) done(t ticket, credits int64, now time.Time) {
 	// for a moment, and a new request could take it ahead of a waiter.
 	n.dispatchLocked()
 	n.qmu.Unlock()
+	if t.probation && credits > 0 {
+		n.repCharge(t.peer, credits, now)
+	}
 	if credits > 0 { // a job that served nothing says nothing about the wait
 		if d := now.Sub(t.start); d > 0 {
 			if cur := n.svc.Load(); cur > 0 {
