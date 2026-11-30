@@ -12,6 +12,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/bitllm-org/bitllm/internal/aci"
@@ -143,7 +145,11 @@ func (n *Node) attest(ctx context.Context, p peer.ID, model string) (*aci.Verifi
 	if err != nil {
 		return nil, err
 	}
-	return verifyReport(raw, nonce)
+	v, err := verifyReport(raw, nonce)
+	if err != nil {
+		return nil, &untrustedTEE{err}
+	}
+	return v, nil
 }
 
 // verifyReport checks a report; tests swap it, having no TDX hardware.
@@ -159,46 +165,120 @@ var verifyReport = func(raw []byte, nonce string) (*aci.Verified, error) {
 	return v, nil
 }
 
-// teeRecheck is how long a verified TEE key is used before a fresh report.
-const teeRecheck = time.Hour
+// teeRecheck is how long a verified TEE key is used before a fresh report,
+// and teeRetry how long a server whose report failed is left alone.
+const (
+	teeRecheck = time.Hour
+	teeRetry   = time.Minute
+)
 
+// teeKey is what the last report through one server showed: a verified key,
+// or why it could not be verified.
 type teeKey struct {
 	v    *aci.Verified
+	err  error
 	when time.Time
 }
 
-// teeKeyFor returns a verified TEE key for model, from cache or from a fresh
-// report through one of the peers that serve it.
-func (n *Node) teeKeyFor(ctx context.Context, model string, cands []peer.ID) (*aci.Verified, error) {
-	n.aciMu.Lock()
-	k, ok := n.teeKeys[model]
-	n.aciMu.Unlock()
-	now := time.Now()
-	if ok && now.Before(k.v.NotAfter) && now.Sub(k.when) < teeRecheck {
-		return k.v, nil
+func (k teeKey) fresh(now time.Time) bool {
+	if k.err != nil {
+		return now.Sub(k.when) < teeRetry
 	}
-	var last error = errors.New("no server for this model answered with a TEE report")
-	for i, p := range cands {
-		if i == 3 {
-			break
-		}
-		v, err := n.attest(ctx, p, model)
-		if err != nil {
-			log.Printf("TEE report for %s via %s: %v", model, p, err)
-			last = err
-			continue
-		}
-		n.aciMu.Lock()
-		if n.teeKeys == nil {
-			n.teeKeys = map[string]teeKey{}
-		}
-		n.teeKeys[model] = teeKey{v, now}
-		n.aciMu.Unlock()
-		log.Printf("verified the TEE behind %s: build %s, keyset %.24s…, Intel TCB %s, valid until %s", model, v.RepoCommit, v.Digest, tcbOr(v.TCB), v.NotAfter.Format(time.DateOnly))
-		return v, nil
-	}
-	return nil, last
+	return now.Before(k.v.NotAfter) && now.Sub(k.when) < teeRecheck
 }
+
+// untrustedTEE is a report that arrived and did not verify, as opposed to one
+// that could not be fetched.
+type untrustedTEE struct{ err error }
+
+func (e *untrustedTEE) Error() string { return e.err.Error() }
+func (e *untrustedTEE) Unwrap() error { return e.err }
+
+// teeKeyOf returns the verified key of the TEE behind server p, from cache or
+// from a fresh report through p. Each server is checked by itself: two servers
+// of one model name may sit in front of different TEEs, and what a server
+// announces is only its claim. One report per server is fetched at a time, and
+// requests that arrive meanwhile wait for it, so a burst costs the server one
+// hardware quote. Only a report that fails to verify is held against a server;
+// one that could not be fetched is tried again by the next request.
+func (n *Node) teeKeyOf(ctx context.Context, p peer.ID, offer string) (*aci.Verified, error) {
+	var mine chan struct{}
+	for mine == nil {
+		now := time.Now()
+		n.aciMu.Lock()
+		if k, ok := n.teeKeys[p]; ok && k.fresh(now) {
+			if k.err == nil {
+				n.noteTEE(offer, k)
+			}
+			n.aciMu.Unlock()
+			return k.v, k.err
+		}
+		wait, busy := n.teeBusy[p]
+		if !busy {
+			if n.teeBusy == nil {
+				n.teeBusy = map[peer.ID]chan struct{}{}
+			}
+			mine = make(chan struct{})
+			n.teeBusy[p] = mine
+		}
+		n.aciMu.Unlock()
+		if busy {
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	v, err := n.attest(ctx, p, offer)
+	now := time.Now()
+	var bad *untrustedTEE
+	n.aciMu.Lock()
+	delete(n.teeBusy, p)
+	close(mine)
+	if err == nil || errors.As(err, &bad) {
+		if n.teeKeys == nil {
+			n.teeKeys = map[peer.ID]teeKey{}
+		}
+		if len(n.teeKeys) >= maxPeers {
+			for id, old := range n.teeKeys {
+				if !old.fresh(now) {
+					delete(n.teeKeys, id)
+				}
+			}
+		}
+		k := teeKey{v, err, now}
+		if len(n.teeKeys) < maxPeers {
+			n.teeKeys[p] = k
+		}
+		if err == nil {
+			n.noteTEE(offer, k)
+		}
+	}
+	n.aciMu.Unlock()
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("TEE report for %s via %s: %v", offer, p, err)
+		}
+		return nil, err
+	}
+	log.Printf("verified the TEE behind %s at %s: build %s, keyset %.24s…, Intel TCB %s, valid until %s", offer, p, v.RepoCommit, v.Digest, tcbOr(v.TCB), v.NotAfter.Format(time.DateOnly))
+	return v, nil
+}
+
+// noteTEE records, for GET /status, the TEE a request for offer is sealed to.
+// The caller holds aciMu.
+func (n *Node) noteTEE(offer string, k teeKey) {
+	if n.teeLast == nil {
+		n.teeLast = map[string]teeKey{}
+	}
+	if _, known := n.teeLast[offer]; known || len(n.teeLast) < protocol.MaxPeers {
+		n.teeLast[offer] = k
+	}
+}
+
+// teeHeader is the response header that says what an answer was sealed to.
+const teeHeader = "X-BitLLM-TEE"
 
 // teeSummary is the X-BitLLM-TEE value for an answer sealed to v.
 func teeSummary(v *aci.Verified) string {
@@ -219,7 +299,12 @@ func (n *Node) teeStatus() map[string]any {
 	n.aciMu.Lock()
 	defer n.aciMu.Unlock()
 	out := map[string]any{}
-	for model, k := range n.teeKeys {
+	now := time.Now()
+	for model, k := range n.teeLast {
+		if !now.Before(k.v.NotAfter) {
+			delete(n.teeLast, model) // its key expired: nothing is sealed to it any more
+			continue
+		}
 		out[model] = map[string]any{
 			"verified":    true,
 			"checked_at":  k.when.UTC().Format(time.RFC3339),
@@ -247,6 +332,7 @@ func sealRequest(v *aci.Verified, model string, body []byte) ([]byte, *aci.Sessi
 	if err != nil {
 		return nil, nil, err
 	}
+	doc["model"] = model // the name its servers know, without the tee/ prefix
 	if err := sess.SealChat(doc); err != nil {
 		return nil, nil, err
 	}
@@ -310,8 +396,37 @@ func (o *openWriter) Flush() {
 	}
 }
 
-// sealedFor reports whether requests for model must be sealed to a TEE.
-func sealedFor(model string) bool { return teeModels[model] }
+// sealedModel reads a model name as a local client asks for it: the name this
+// node lists it under, the name its servers know, and whether every request for
+// it must be sealed to a TEE. The client says so with the tee/ prefix, so
+// whether a prompt may leave in the clear never depends on what a peer claims.
+func sealedModel(asked string) (offer, wire string, sealed bool) {
+	if legacySealed[asked] {
+		asked = protocol.SealedPrefix + asked
+	}
+	wire, sealed = strings.CutPrefix(asked, protocol.SealedPrefix)
+	return asked, wire, sealed
+}
+
+// offered is a peer's announce as this node uses it: a model the peer serves
+// only sealed is listed as tee/<model>. Every later choice (who may answer a
+// request, what GET /v1/models and GET /network list) then keeps the sealed and
+// the plain servers of one model name apart.
+func offered(a protocol.Announce) protocol.Announce {
+	var out []string
+	for i, m := range a.Models {
+		if slices.Contains(a.Sealed, m) || legacySealed[m] {
+			if out == nil {
+				out = slices.Clone(a.Models)
+			}
+			out[i] = protocol.SealedPrefix + m
+		}
+	}
+	if out != nil {
+		a.Models = out
+	}
+	return a
+}
 
 // What GET /v1/models says about who can read a model's requests, so nobody
 // mistakes one kind for the other.
@@ -324,16 +439,18 @@ const (
 	privacyOperator = "operator-trusted"
 )
 
-func privacyOf(model string) string {
-	if sealedFor(model) {
+func privacyOf(offer string) string {
+	if strings.HasPrefix(offer, protocol.SealedPrefix) {
 		return privacyTEE
 	}
 	return privacyOperator
 }
 
-// teeModels are served behind Attested Confidential Inference: the gateway
-// seals every request for them and refuses to send one in the clear.
-var teeModels = map[string]bool{
+// legacySealed are the sealed models of v0.6, which named them in the program:
+// its servers do not announce them as sealed, and its users ask for them
+// without the prefix. Both keep working. Nothing is added here: a server says
+// what it seals in its announce.
+var legacySealed = map[string]bool{
 	"phala/deepseek-v4.1-flash-1017-uncensored": true,
 }
 

@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -134,9 +135,11 @@ type peerInfo struct {
 type Node struct {
 	cfg          Config
 	aciMu        sync.Mutex
-	aciLast      time.Time         // next attestation fetch a peer may start (handleACI)
-	teeKeys      map[string]teeKey // verified TEE keys by model (gateway)
-	seen         *firstSeen        // when each node first asked us for work (--new-daily)
+	aciLast      time.Time                 // next attestation fetch a peer may start (handleACI)
+	teeKeys      map[peer.ID]teeKey        // the TEE behind each sealed server, as last checked (gateway)
+	teeLast      map[string]teeKey         // per sealed model, the TEE a request was last sealed to (GET /status)
+	teeBusy      map[peer.ID]chan struct{} // closed when the report being fetched through that server is in
+	seen         *firstSeen                // when each node first asked us for work (--new-daily)
 	host         host.Host
 	dht          *dht.IpfsDHT
 	topic        *pubsub.Topic
@@ -788,6 +791,9 @@ func (n *Node) announceLoop(ctx context.Context) {
 			a.Weights = n.cfg.Weights
 			a.Loc = n.cfg.Location
 			omitted = capAnnounce(&a)
+			if n.cfg.E2EEOnly {
+				a.Sealed = a.Models // one upstream, and it takes sealed requests only
+			}
 		}
 		if len(a.Models) == 0 {
 			a.Free, a.Max = 0, 1
@@ -824,7 +830,7 @@ func (n *Node) announceLoop(ctx context.Context) {
 func capAnnounce(a *protocol.Announce) (omitted int) {
 	var canonical, other []string
 	for _, m := range a.Models {
-		if !protocol.ValidModelName(m) {
+		if !protocol.ValidModelName(m) || protocol.ReservedName(m) {
 			omitted++
 		} else if _, ok := models.Manifest[m]; ok {
 			canonical = append(canonical, m)
@@ -953,7 +959,7 @@ func (n *Node) remember(from peer.ID, a protocol.Announce) {
 	if len(addrs) == 0 && known && a.Relay {
 		addrs = old.addrs // what a lookup found outlives the peerstore entry
 	}
-	n.peers[from] = &peerInfo{Announce: a, seen: time.Now(), addrs: addrs}
+	n.peers[from] = &peerInfo{Announce: offered(a), seen: time.Now(), addrs: addrs}
 	n.mu.Unlock()
 	if a.Relay && len(addrs) == 0 {
 		n.lookupRelay(from) // gossip carries no addresses
@@ -1220,12 +1226,14 @@ func (n *Node) candidates(model string) []peer.ID {
 		recent  bool // answered recently
 	}
 	var cs []c
-	want := n.manifest()[model].Weights
+	// Weights are recorded and claimed under the name on the wire.
+	wire := strings.TrimPrefix(model, protocol.SealedPrefix)
+	want := n.manifest()[wire].Weights
 	now := time.Now()
 	for p, a := range n.alive() {
 		// A peer that says it loads other weights than the name stands for
 		// is serving another model under this name, by its own account.
-		if h := a.Weights[model]; want != "" && h != "" && h != want {
+		if h := a.Weights[wire]; want != "" && h != "" && h != want {
 			continue
 		}
 		var demoted bool
