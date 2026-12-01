@@ -277,18 +277,58 @@ server whose TEE did not verify, and never in the clear. The same model under it
 anyone serves it that way, is a separate entry in the list, served by other machines.
 
 Both APIs work with sealed models: an Anthropic request is turned into a chat request on your
-machine before it is sealed, so Claude Code needs only the `tee/` name as its model. One limit of
-the encryption (E2EE v2) matters for agents: tool definitions, and the name and arguments of every
-tool call, are not sealed. The relaying server can read them, and could change them: for a coding
-agent that includes the shell commands it runs and the text it writes to files. When a request
-carries tools, `X-BitLLM-TEE` ends with `tools=unsealed` to say so; when it carries none, an answer
-that comes back with a tool call is refused.
+machine before it is sealed, so Claude Code needs only the `tee/` name as its model.
 
-Sealing gives you privacy, not proof of who answered. The relaying server cannot read an answer, but
-it could replace one with text of its own, sealed to your key, without knowing what you asked. The
-TEE signs a receipt for every request that would show this, and BitLLM does not check those
-receipts yet. If a changed answer would cost you more than a wrong answer from any model does,
-count the relaying server among the parties you trust.
+How much is protected depends on the encryption the TEE takes, and `X-BitLLM-TEE` names it. Your
+gateway reads that from the key list the TEE attested, which nobody on the way can change. When the
+TEE takes the newer version, your gateway uses no other, and it never sends a request in a weaker
+form after an error.
+
+With `e2ee=v2.1`, your messages, the system prompt, tool results, the arguments of every tool call,
+the model's reasoning and its answer are all sealed. The request also carries a sealed digest of
+its whole body, and every answer carries a keyed checksum that only the TEE that opened your
+request can make. So the relaying server can neither read these nor change a request, or an answer
+that is not streamed: it cannot add or drop a message, raise `max_tokens`, take out a tool, rename
+a tool call or replace an answer, and it can no longer read an answer by putting its own key in
+place of yours. Three things are not covered, and the protocol says so itself:
+
+- Tool definitions and the names of tool calls stay readable. So do a `response_format` schema,
+  `stop` sequences, and everything else that is not message text: roles, the model name, sampling
+  settings, token counts and the length of each sealed field. The relaying server can read them and
+  cannot change them. `X-BitLLM-TEE` names the larger ones after `readable=`, for example
+  `readable=tool-definitions,tool-names`; the name a message carries and `tool_choice` are readable
+  too. Keep private text out of tool descriptions.
+- Errors are not authenticated. The relaying server can make up a refusal, so an error tells you
+  nothing certain about the TEE.
+- A streamed answer comes in events, and nothing numbers them. Every event that reaches you is the
+  TEE's own, unchanged, and belongs to this answer, but the relaying server can still drop one from
+  the middle, repeat one or put them in another order. For text that loses or doubles some words.
+  For a streamed tool call it can change the arguments, by leaving a piece of them out. The header
+  says `stream=unsequenced` on every streamed answer. Your gateway does refuse a stream that ends
+  without the TEE's own event that says the answer is finished. That stops a stream that is simply
+  cut off, but not one where earlier events are dropped and the last ones kept. Noticing a missing
+  piece takes the TEE's signed receipt, which BitLLM does not check yet. An answer that is not
+  streamed has no such gap: when an agent's tool calls must reach you exactly as the model wrote
+  them, ask with `"stream": false`.
+
+A sealed v2.1 request cannot be changed on the way, so your own gateway now does what the serving
+node used to do to it: it leaves out request fields that servers do not pass on, asks for one
+answer, and keeps `max_tokens` within the limit the server names. It also leaves out what the
+protocol would not seal and the model does not need: the `user` id, and members of a message other
+than its role, content, name, reasoning, tool calls and tool call id. A server that relays for such
+a TEE has to run a BitLLM that knows v2.1. If it does not, that server refuses the sealed request,
+and your gateway says that the server must update and does not send the request again in any
+weaker form.
+
+With `e2ee=v2`, which is what an older TEE takes, less is covered. Tool definitions, and the name
+and arguments of every tool call, are not sealed. The relaying server can read them, and could
+change them: for a coding agent that includes the shell commands it runs and the text it writes to
+files. When a request carries tools, `X-BitLLM-TEE` ends with `tools=unsealed` to say so; when it
+carries none, an answer that comes back with a tool call is refused. An answer is also private
+without being proven: the relaying server cannot read it, but it could replace it with text of its
+own, sealed to your key, without knowing what you asked. If a changed answer would cost you more
+than a wrong answer from any model does, use a model whose header says `e2ee=v2.1`, or count the
+relaying server among the parties you trust.
 
 To serve a model from a TEE gateway you run, start your node with `--e2ee-only`. It announces its
 models as sealed, relays the gateway's attestation, and refuses any request that is not sealed.
