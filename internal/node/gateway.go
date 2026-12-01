@@ -373,10 +373,12 @@ func (n *Node) complete(path string) http.HandlerFunc {
 					}
 					b, sess, err := sealRequest(v, wireModel, body)
 					if err != nil {
+						w.Header().Del(teeHeader) // an earlier try may have set it
 						gatewayErr(w, path, 400, "could not encrypt this request: "+err.Error())
 						return
 					}
 					if len(b) > maxGatewayBody {
+						w.Header().Del(teeHeader)
 						gatewayErr(w, path, 413, msgTooLarge)
 						return
 					}
@@ -384,7 +386,13 @@ func (n *Node) complete(path string) http.HandlerFunc {
 					send, sealHdr, out = b, sess.Headers(), sealed
 					// Tell the caller what it was sealed to, so anyone can see
 					// the answer came through a TEE this client checked itself.
-					w.Header().Set(teeHeader, teeSummary(v))
+					// E2EE v2 seals message contents only: tool definitions and
+					// tool calls stay readable, and the header says so.
+					summary := teeSummary(v)
+					if sess.ToolsInClear() {
+						summary += "; tools=unsealed"
+					}
+					w.Header().Set(teeHeader, summary)
 				}
 				started, err := n.inferSealed(r.Context(), p, wire, send, req.Stream, out, wait, sealHdr)
 				if sealed != nil && sealed.err != nil {

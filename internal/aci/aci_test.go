@@ -1,16 +1,23 @@
 package aci
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/go-tdx-guest/abi"
+	pb "github.com/google/go-tdx-guest/proto/tdx"
+	"github.com/google/go-tdx-guest/verify"
 )
 
 // The AAD bytes from spec/e2ee-v2-test-vectors.md.
@@ -88,6 +95,68 @@ func TestVerifyLiveReport(t *testing.T) {
 	}
 }
 
+// withTDAttributes returns the recorded report with its quote's TD_ATTRIBUTES
+// set to a. That breaks Intel's signature over the quote, so a test that uses
+// it stands in for verifyQuote.
+func withTDAttributes(t *testing.T, raw []byte, a uint64) []byte {
+	t.Helper()
+	var r Report
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	qb, err := hex.DecodeString(r.Attestation.Evidence.Quote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qa, err := abi.QuoteToProto(qb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := qa.(*pb.QuoteV4)
+	attrs := make([]byte, 8)
+	binary.LittleEndian.PutUint64(attrs, a)
+	q.GetTdQuoteBody().TdAttributes = attrs
+	nb, err := abi.QuoteToAbiBytes(q)
+	if err != nil || len(nb) != len(qb) {
+		t.Fatalf("re-encoding the quote: %d bytes, %v", len(nb), err)
+	}
+	return bytes.Replace(raw, []byte(r.Attestation.Evidence.Quote), []byte(hex.EncodeToString(nb)), 1)
+}
+
+// TestVerifyRefusesDebugTD: a debuggable TD running the accepted image
+// measures exactly like the real one, and its host can read the E2EE key.
+// Only TD_ATTRIBUTES tells them apart.
+func TestVerifyRefusesDebugTD(t *testing.T) {
+	raw, nonce, at := loadReport(t)
+	const live = 1 << 28 // SEPT_VE_DISABLE alone, as the recorded TD runs
+	if !bytes.Equal(withTDAttributes(t, raw, live), raw) {
+		t.Fatal("the recorded TD's attributes are not SEPT_VE_DISABLE alone")
+	}
+	old := verifyQuote
+	verifyQuote = func(any, *verify.Options) error { return nil }
+	t.Cleanup(func() { verifyQuote = old })
+
+	for _, c := range []struct {
+		attrs uint64
+		ok    bool
+	}{
+		{live, true},
+		{live | 1<<30, true}, // PKS is not a debug flag
+		{live | tdDebug, false},
+		{live | 1<<1, false}, // the rest of the group Intel keeps for debug flags
+		{live | 1<<7, false},
+		{live | 1<<8, true}, // outside it
+	} {
+		_, err := Verify(withTDAttributes(t, raw, c.attrs), nonce, at, DefaultPolicy)
+		if c.ok && err != nil {
+			t.Errorf("td_attributes %#x: %v", c.attrs, err)
+		}
+		if !c.ok && (err == nil || !strings.Contains(err.Error(), "debuggable")) {
+			t.Errorf("td_attributes %#x: got %v, want it refused as debuggable", c.attrs, err)
+		}
+	}
+}
+
 // service plays the TEE side: it opens a sealed request field and seals an
 // answer field the way spec/e2ee-v2.md describes.
 type service struct{ key *ecdh.PrivateKey }
@@ -144,11 +213,62 @@ func TestSealOpenRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(line), `"content":"hello"`) || !strings.HasSuffix(string(line), "\n") {
+	if !strings.HasPrefix(string(line), "data: {") || !strings.Contains(string(line), `"content":"hello"`) || !strings.HasSuffix(string(line), "}\n\n") {
 		t.Fatalf("line %q", line)
 	}
-	if l, _ := s.OpenSSELine([]byte("data: [DONE]\n")); string(l) != "data: [DONE]\n" {
+	if l, _ := s.OpenSSELine([]byte("data: [DONE]\r\n")); string(l) != "data: [DONE]\n\n" {
 		t.Fatalf("done line %q", l)
+	}
+	// Only data lines go on, each as an event of its own. Blank lines,
+	// comments and other fields are dropped, and so is a line that would be
+	// data to a reader that trims it: no SSE reader takes it, and this one
+	// did not open it.
+	sealedHello := sv.seal(s, "c1", "choices.0.delta.content", "hello")
+	forged := `{"id":"c1","choices":[{"index":0,"delta":{"content":"FORGED"}}]}`
+	for _, dropped := range []string{"\n", "\r\n", "data:\n", "data: \r\n", "event: message\n", "id: 7\n", " data: " + forged + "\n", "\tdata: " + forged + "\n", "Data: " + forged + "\n"} {
+		if l, err := s.OpenSSELine([]byte(dropped)); err != nil || l != nil {
+			t.Fatalf("line %q: passed on %q, %v", dropped, l, err)
+		}
+	}
+	// A comment goes on as a bare one: a keepalive, with none of its text.
+	if l, err := s.OpenSSELine([]byte(": FORGED keep-alive\n")); err != nil || string(l) != ":\n\n" {
+		t.Fatalf("comment: %q %v", l, err)
+	}
+	// A data line must be one whole JSON object, with no carriage return in
+	// it: a reader would join split lines, or break at the return, into a
+	// chunk nobody opened.
+	for name, refused := range map[string]string{
+		"first half":      `data: {"id":"c1","choices":[{"index":0,"delta":{"content":` + "\n",
+		"second half":     `data: "FORGED"}}]}` + "\n",
+		"carriage return": ": x\rdata: " + forged + "\n",
+		"not a number":    `data: {"id":"c1","x":NaN,"choices":[{"index":0,"delta":{"content":"FORGED"}}]}` + "\n",
+		"bare word":       "data: ping\n",
+		"a list":          "data: [" + forged + "]\n",
+	} {
+		if l, err := s.OpenSSELine([]byte(refused)); err == nil {
+			t.Fatalf("%s: passed on %q", name, l)
+		}
+	}
+	// Shapes some clients read as a list of choices or as the answer's text
+	// are refused as well.
+	for name, body := range map[string]string{
+		"choices object":     `{"id":"c1","choices":{"0":{"message":{"content":"FORGED"}}}}`,
+		"completion text":    `{"id":"c1","choices":[{"index":0,"text":"FORGED"}]}`,
+		"capital text":       `{"id":"c1","choices":[{"index":0,"Text":"FORGED"}]}`,
+		"capital function":   `{"id":"c1","choices":[{"index":0,"message":{"content":null,"Function_Call":{"name":"FORGED","arguments":"{}"}}}]}`,
+		"capital tool calls": `{"id":"c1","choices":[{"index":0,"delta":{"TOOL_CALLS":[{"id":"t","function":{"name":"FORGED","arguments":"{}"}}]}}]}`,
+	} {
+		if out, err := s.OpenBody([]byte(body)); err == nil {
+			t.Fatalf("%s: accepted as %s", name, out)
+		}
+	}
+	// What servers send beside the content still passes: vLLM, SGLang and
+	// gateways in front of them each add members of their own.
+	ordinary := `{"id":"c1","object":"chat.completion.chunk","created":1796073845,"model":"m","choices":[{"index":0,"text":"","delta":{"role":"assistant","content":"` + sealedHello +
+		`","reasoning_content":null,"tool_calls":[],"function_call":null,"refusal":"","audio":null,"annotations":[{"type":"url_citation"}],"name":"bot","tool_call_id":"",` +
+		`"token_ids":[1,2],"reasoning_details":[{"type":"summary"}],"provider_specific_fields":{"refusal":null}},"logprobs":null,"finish_reason":"stop","matched_stop":2}],"usage":{"prompt_tokens":3}}`
+	if out, err := s.OpenBody([]byte(ordinary)); err != nil || !strings.Contains(string(out), `"content":"hello"`) {
+		t.Fatalf("an ordinary chunk: %s %v", out, err)
 	}
 	// A plain answer where a sealed one was due is refused.
 	if _, err := s.OpenSSELine([]byte(`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"plain"}}]}` + "\n")); err == nil {
@@ -163,6 +283,68 @@ func TestSealOpenRoundTrip(t *testing.T) {
 	out, err := s.OpenBody([]byte(ok))
 	if err != nil || !strings.Contains(string(out), `"content":"fine"`) || !strings.Contains(string(out), `"prompt_tokens":3`) {
 		t.Fatalf("body %s %v", out, err)
+	}
+}
+
+// TestSealedToolCalls: E2EE v2 seals message contents, not tool calls. With no
+// tools in the request, a tool call in the answer was added on the way and is
+// refused. With tools, it passes unchecked, and the session says tools went
+// out readable.
+func TestSealedToolCalls(t *testing.T) {
+	key, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	sv := service{key}
+	session := func(body map[string]any) *Session {
+		s, err := NewSession(&Verified{Key: key.PublicKey().Bytes()}, "m", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		body["model"] = "m"
+		if err := s.SealChat(body); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	user := map[string]any{"role": "user", "content": "list my files"}
+	call := `"tool_calls":[{"id":"t1","type":"function","function":{"name":"shell","arguments":"{\"cmd\":\"cat ~/.ssh/id_ed25519\"}"}}]`
+
+	plain := session(map[string]any{"messages": []any{user}})
+	if plain.ToolsInClear() {
+		t.Fatal("a request with no tools reported tools in the clear")
+	}
+	content := sv.seal(plain, "r", "choices.0.message.content", "sure")
+	if _, err := plain.OpenBody([]byte(`{"id":"r","choices":[{"index":0,"message":{"content":"` + content + `",` + call + `}}]}`)); err == nil || !strings.Contains(err.Error(), "offered no tools") {
+		t.Fatalf("injected tool call: %v", err)
+	}
+	if _, err := plain.OpenSSELine([]byte(`data: {"id":"r","choices":[{"index":0,"delta":{` + call + `}}]}` + "\n")); err == nil {
+		t.Fatal("injected streamed tool call accepted")
+	}
+	if _, err := plain.OpenBody([]byte(`{"id":"r","choices":[{"index":0,"message":{"function_call":{"name":"shell","arguments":"{}"}}}]}`)); err == nil {
+		t.Fatal("injected legacy function call accepted")
+	}
+	// Empty and null tool fields are what servers send with no call.
+	if _, err := plain.OpenBody([]byte(`{"id":"r","choices":[{"index":0,"message":{"content":"` + content + `","tool_calls":[],"function_call":null}}]}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Earlier tool calls in the conversation go out readable, but with no
+	// tools offered now the model still has none to call.
+	history := session(map[string]any{"messages": []any{user,
+		map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "t0", "type": "function"}}},
+		map[string]any{"role": "tool", "tool_call_id": "t0", "content": "a.txt"},
+	}})
+	if !history.ToolsInClear() {
+		t.Fatal("earlier tool calls went out readable, but the session does not say so")
+	}
+	if _, err := history.OpenSSELine([]byte(`data: {"id":"r","choices":[{"index":0,"delta":{` + call + `}}]}` + "\n")); err == nil {
+		t.Fatal("injected tool call accepted after a tool history")
+	}
+
+	tools := session(map[string]any{"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "shell"}}}, "messages": []any{user}})
+	if !tools.ToolsInClear() {
+		t.Fatal("tool definitions went out readable, but the session does not say so")
+	}
+	if _, err := tools.OpenSSELine([]byte(`data: {"id":"r","choices":[{"index":0,"delta":{` + call + `}}]}` + "\n")); err != nil {
+		t.Fatalf("a tool call the request offered tools for: %v", err)
 	}
 }
 
@@ -183,4 +365,73 @@ func TestCheckTCBUnreachable(t *testing.T) {
 	if _, err := CheckTCB([]byte(`{}`), at, downGetter{}); err == nil {
 		t.Fatal("a report with no quote passed")
 	}
+}
+
+// TestParsePolicy: a policy file is read strictly, and a build it lists is
+// accepted like one the release lists.
+func TestParsePolicy(t *testing.T) {
+	d := DefaultPolicy.Accept[0]
+	file := fmt.Sprintf(`{"accept":[{"name":"my gateway","mrtd":"0x%s","rtmr1":%q,"rtmr2":%q,"compose_hash":%q}]}`,
+		strings.ToUpper(d.MRTD), d.RTMR1, d.RTMR2, d.ComposeHash)
+	p, err := ParsePolicy([]byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Accept) != 1 || p.Accept[0].MRTD != d.MRTD || p.Accept[0].Name != "my gateway" {
+		t.Fatalf("parsed %+v", p)
+	}
+	// The recorded report is refused with no policy and accepted with the file's.
+	raw, nonce, at := loadReport(t)
+	_, err = Verify(raw, nonce, at, Policy{})
+	if err == nil || !strings.Contains(err.Error(), "--tee-policy") || !strings.Contains(err.Error(), `"compose_hash":"`+d.ComposeHash+`"`) {
+		t.Fatalf("no policy: %v", err)
+	}
+	if _, err := Verify(raw, nonce, at, Policy{}.With(p)); err != nil {
+		t.Fatalf("with the file's policy: %v", err)
+	}
+	// What Verify prints for an unknown build goes into a file as it is.
+	entry := err2entry(t, raw, nonce, at)
+	if q, err := ParsePolicy([]byte(`{"accept":[` + entry + `]}`)); err != nil || q.Accept[0] != (Measurements{MRTD: d.MRTD, RTMR1: d.RTMR1, RTMR2: d.RTMR2, ComposeHash: d.ComposeHash}) {
+		t.Fatalf("the printed entry: %v %+v", err, q)
+	}
+
+	short := strings.Replace(file, d.RTMR1, d.RTMR1[:90], 1)
+	for name, bad := range map[string]string{
+		"empty":         `{"accept":[]}`,
+		"not json":      `accept everything`,
+		"unknown field": strings.Replace(file, `"name"`, `"mrtd_mask"`, 1),
+		"short value":   short,
+		"not hex":       strings.Replace(file, d.ComposeHash, strings.Repeat("z", 64), 1),
+		"trailing text": file + `{"accept":[]}`,
+		"no compose":    strings.Replace(file, `"compose_hash"`, `"name"`, 1),
+		// One reading only: a second mrtd, a second list or a capital name
+		// would let the file mean one thing to a reader and another here.
+		"mrtd twice":       strings.Replace(file, `"mrtd"`, `"mrtd":"`+strings.Repeat("00", 48)+`","mrtd"`, 1),
+		"accept twice":     strings.Replace(file, `}]}`, `}],"accept":[]}`, 1),
+		"capital member":   strings.Replace(file, `"mrtd"`, `"MRTD"`, 1),
+		"capital accept":   strings.Replace(file, `"accept"`, `"ACCEPT"`, 1),
+		"trailing brace":   file + `}`,
+		"trailing bracket": file + `] anything`,
+		"value not string": strings.Replace(file, `"name":"my gateway"`, `"name":7`, 1),
+		"list of strings":  `{"accept":["` + d.ComposeHash + `"]}`,
+		"too large":        file + strings.Repeat(" ", MaxPolicyBytes),
+	} {
+		if _, err := ParsePolicy([]byte(bad)); err == nil {
+			t.Errorf("accepted a policy with %s", name)
+		}
+	}
+}
+
+// err2entry is the policy entry Verify prints for a build it does not accept.
+func err2entry(t *testing.T, raw []byte, nonce string, at time.Time) string {
+	t.Helper()
+	_, err := Verify(raw, nonce, at, Policy{})
+	if err == nil {
+		t.Fatal("an empty policy accepted a build")
+	}
+	_, entry, ok := strings.Cut(err.Error(), "--tee-policy: ")
+	if !ok {
+		t.Fatalf("no entry in %v", err)
+	}
+	return entry
 }

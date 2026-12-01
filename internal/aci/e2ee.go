@@ -31,6 +31,11 @@ type Session struct {
 	service *ecdh.PublicKey
 	client  *ecdh.PrivateKey
 	keyHex  string
+	// E2EE v2 seals message contents only. offersTools is whether the request
+	// gave the model tools: without them, a tool call in the answer did not
+	// come from the model. toolsInClear is whether anything about tools went
+	// out readable, definitions or earlier tool calls.
+	offersTools, toolsInClear bool
 }
 
 // NewSession starts a request for model, sealed to the workload key v proved.
@@ -132,17 +137,23 @@ func (s *Session) open(id, field, ct string) (string, error) {
 // SealChat encrypts every message content of a decoded chat completions
 // request in place (spec/e2ee-v2.md §5): a string content as itself, a
 // structured one as its compact JSON. Tool call arguments and tool
-// definitions are not covered by E2EE v2 and stay readable.
+// definitions are not covered by E2EE v2 and stay readable: ToolsInClear
+// says whether the request had any.
 func (s *Session) SealChat(body map[string]any) error {
 	if m, _ := body["model"].(string); m != s.model {
 		return errors.New("aci: request model differs from the session's")
 	}
+	s.offersTools = present(body["tools"]) || present(body["functions"])
+	s.toolsInClear = s.offersTools
 	msgs, _ := body["messages"].([]any)
 	sealed := 0
 	for i, m := range msgs {
 		msg, ok := m.(map[string]any)
 		if !ok {
 			continue
+		}
+		if present(msg["tool_calls"]) || present(msg["function_call"]) {
+			s.toolsInClear = true
 		}
 		var plain []byte
 		switch c := msg["content"].(type) {
@@ -172,6 +183,29 @@ func (s *Session) SealChat(body map[string]any) error {
 	return nil
 }
 
+// ToolsInClear reports whether the sealed request carried tool definitions or
+// earlier tool calls. E2EE v2 leaves those readable to the peer that passes
+// the request to the TEE, and the tool calls in the answer are not
+// authenticated.
+func (s *Session) ToolsInClear() bool { return s.toolsInClear }
+
+// present reports whether a decoded JSON value holds anything. Null, an empty
+// string, an empty array and an empty object do not: servers send those when
+// there is no tool call.
+func present(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		return x != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	}
+	return true
+}
+
 // choiceFields are the generated-content fields a v2 service seals.
 var choiceFields = map[string][]string{
 	"message": {"content", "reasoning", "reasoning_content"},
@@ -179,24 +213,39 @@ var choiceFields = map[string][]string{
 }
 
 // OpenChat decrypts a chat completion, or one streamed chunk of it, in place.
-// Every content field must open: a plain one means the answer did not come
-// from the sealed path, and is refused. So is a member whose name differs from
-// a content field's only in case, or content that is not a string: a client
-// that reads names loosely (Go's decoder does) would take either for the
-// answer, and neither went through the TEE.
+//
+// What this checks is that the answer's text crossed the relay unreadable. A
+// content field in the clear is refused, since whoever passed it on could read
+// it. So is a member whose name differs from a content field's or a tool
+// call's only in case, or content that is not a string: a client that reads
+// names loosely (Go's decoder does) would take those for the answer. A tool
+// call is refused when the request offered no tools.
+//
+// What it does not check is who sealed the answer. A field is sealed to the
+// client's public key, which travels in a request header, so a relay can seal
+// text of its own and it will open here. E2EE v2 leaves that to the TEE's
+// signed receipt for the request (spec/aci.md §7), which nothing here reads
+// yet: an answer is private, not proven to be the model's.
 func (s *Session) OpenChat(doc map[string]any) error {
 	if err := exactNames(doc, "choices"); err != nil {
 		return err
 	}
 	id, _ := doc["id"].(string)
-	choices, _ := doc["choices"].([]any)
+	choices, ok := doc["choices"].([]any)
+	if !ok && doc["choices"] != nil {
+		// An object keyed "0" reads like a list to some clients.
+		return errors.New("aci: the answer's choices are not a list")
+	}
 	for pos, c := range choices {
 		ch, ok := c.(map[string]any)
 		if !ok {
 			continue
 		}
-		if err := exactNames(ch, "message", "delta"); err != nil {
+		if err := exactNames(ch, "message", "delta", "text"); err != nil {
 			return err
+		}
+		if present(ch["text"]) {
+			return fmt.Errorf("aci: choices.%d.text is not sealed", pos)
 		}
 		idx := pos
 		if n, ok := ch["index"].(json.Number); ok {
@@ -211,8 +260,13 @@ func (s *Session) OpenChat(doc map[string]any) error {
 			if !ok {
 				continue
 			}
-			if err := exactNames(obj, fields...); err != nil {
+			if err := exactNames(obj, append([]string{"tool_calls", "function_call"}, fields...)...); err != nil {
 				return err
+			}
+			if !s.offersTools && (present(obj["tool_calls"]) || present(obj["function_call"])) {
+				// The model had no tool to call, so this one was added on
+				// the way.
+				return fmt.Errorf("aci: choices.%d.%s has a tool call, but the request offered no tools", idx, part)
 			}
 			for _, f := range fields {
 				path := "choices." + strconv.Itoa(idx) + "." + part + "." + f
@@ -247,20 +301,38 @@ func exactNames(obj map[string]any, names ...string) error {
 	return nil
 }
 
-// OpenSSELine decrypts one line of a streamed chat completion. Lines that are
-// not data events, and the [DONE] marker, pass through.
+// OpenSSELine decrypts one line of a streamed chat completion, and returns
+// what to pass on: for a data line, the opened chunk as one event of its own;
+// for a comment, a bare comment, so the caller still sees a keepalive; for
+// anything else, nothing. Only text this function read goes on, in one fixed
+// form, because an SSE reader and this one must not disagree about what a line
+// says. A data line that is not one whole JSON object is refused: split over
+// several lines, a reader would join it back into a chunk nobody opened. So is
+// a carriage return inside a line, which ends a line for an SSE reader. Other
+// fields and lines that only look like data (a leading space) carry nothing a
+// chat stream needs, and are dropped.
 func (s *Session) OpenSSELine(line []byte) ([]byte, error) {
-	t := bytes.TrimRight(line, "\r\n")
-	if !bytes.HasPrefix(t, []byte("data:")) {
-		return line, nil
+	t := bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
+	if bytes.IndexByte(t, '\r') >= 0 {
+		return nil, errors.New("aci: a carriage return inside a line of the answer")
 	}
-	payload := bytes.TrimSpace(t[5:])
-	if len(payload) == 0 || string(payload) == "[DONE]" {
-		return line, nil
+	if bytes.HasPrefix(t, []byte(":")) {
+		return []byte(":\n\n"), nil
+	}
+	payload, ok := bytes.CutPrefix(t, []byte("data:"))
+	if !ok {
+		return nil, nil
+	}
+	payload = bytes.TrimSpace(payload)
+	if len(payload) == 0 {
+		return nil, nil
+	}
+	if string(payload) == "[DONE]" {
+		return []byte("data: [DONE]\n\n"), nil
 	}
 	doc, err := decode(payload)
 	if err != nil {
-		return line, nil // not JSON: an error event or a keepalive, nothing sealed
+		return nil, errors.New("aci: a data line of the answer is not one JSON object")
 	}
 	if err := s.OpenChat(doc); err != nil {
 		return nil, err
@@ -269,7 +341,7 @@ func (s *Session) OpenSSELine(line []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(append([]byte("data: "), b...), line[len(t):]...), nil
+	return append(append([]byte("data: "), b...), '\n', '\n'), nil
 }
 
 // OpenBody decrypts a buffered chat completion.

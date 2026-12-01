@@ -145,17 +145,19 @@ func (n *Node) attest(ctx context.Context, p peer.ID, model string) (*aci.Verifi
 	if err != nil {
 		return nil, err
 	}
-	v, err := verifyReport(raw, nonce)
+	v, err := verifyReport(raw, nonce, aci.DefaultPolicy.With(n.cfg.TEEPolicy))
 	if err != nil {
 		return nil, &untrustedTEE{err}
 	}
 	return v, nil
 }
 
-// verifyReport checks a report; tests swap it, having no TDX hardware.
-var verifyReport = func(raw []byte, nonce string) (*aci.Verified, error) {
+// verifyReport checks a report against pol: the builds this release trusts and
+// the ones the operator added (--tee-policy). Tests swap it, having no TDX
+// hardware.
+var verifyReport = func(raw []byte, nonce string, pol aci.Policy) (*aci.Verified, error) {
 	now := time.Now()
-	v, err := aci.Verify(raw, nonce, now, aci.DefaultPolicy)
+	v, err := aci.Verify(raw, nonce, now, pol)
 	if err != nil {
 		return nil, err
 	}
@@ -382,8 +384,10 @@ func (o *openWriter) Write(b []byte) (int, error) {
 			o.err = err
 			return 0, err
 		}
-		if _, err := o.ResponseWriter.Write(out); err != nil {
-			return 0, err
+		if len(out) > 0 {
+			if _, err := o.ResponseWriter.Write(out); err != nil {
+				return 0, err
+			}
 		}
 		o.buf = o.buf[i+1:]
 	}
@@ -431,8 +435,11 @@ func offered(a protocol.Announce) protocol.Announce {
 // What GET /v1/models says about who can read a model's requests, so nobody
 // mistakes one kind for the other.
 const (
-	// The gateway seals every request to a TEE it verified; no relay or
-	// operator can read it.
+	// The gateway seals every request's messages to a TEE it verified; no
+	// relay or operator can read them, or the answer. Tool definitions and
+	// tool calls are not sealed (E2EE v2), which X-BitLLM-TEE flags as
+	// tools=unsealed. Private is all it means: the answer is not proven to
+	// be the TEE's, since the TEE's signed receipts are not checked yet.
 	privacyTEE = "tee-e2ee"
 	// The node that serves the model reads the request, like any API
 	// provider: you trust its operator.

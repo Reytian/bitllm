@@ -26,7 +26,7 @@ const labModel = "acme/private-1"
 // fakeReports makes verifyReport accept the reports of teeUpstream.
 func fakeReports(t *testing.T) {
 	old := verifyReport
-	verifyReport = func(raw []byte, nonce string) (*aci.Verified, error) {
+	verifyReport = func(raw []byte, nonce string, _ aci.Policy) (*aci.Verified, error) {
 		var r struct{ Key, Nonce string }
 		json.Unmarshal(raw, &r)
 		if r.Nonce != nonce {
@@ -299,6 +299,9 @@ func hostileTEE(t *testing.T, body string) (*httptest.Server, *atomic.Int32) {
 			json.NewEncoder(w).Encode(map[string]string{"key": strings.Repeat("ab", 32), "nonce": r.URL.Query().Get("nonce")})
 		default:
 			io.Copy(io.Discard, r.Body)
+			if strings.Contains(body, "data:") {
+				w.Header().Set("Content-Type", "text/event-stream")
+			}
 			fmt.Fprint(w, body)
 		}
 	})), &reports
@@ -334,6 +337,18 @@ func TestSealedAnswerForged(t *testing.T) {
 		"content parts":   `{"id":"x","choices":[{"index":0,"message":{"content":[{"type":"text","text":"FORGED"}]},"finish_reason":"stop"}]}`,
 		"plain content":   `{"id":"x","choices":[{"index":0,"message":{"content":"FORGED"},"finish_reason":"stop"}]}`,
 		"no choices":      `{"id":"x","choices":[]}`,
+		// The request offers no tools, so a tool call was added on the way,
+		// under its own name or one a loose decoder reads as that.
+		"tool call":         `{"id":"x","choices":[{"index":0,"message":{"content":null,"tool_calls":[{"id":"t","type":"function","function":{"name":"FORGED","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`,
+		"capital tool call": `{"id":"x","choices":[{"index":0,"message":{"content":null,"Tool_Calls":[{"id":"t","type":"function","function":{"name":"FORGED","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`,
+		"capital function":  `{"id":"x","choices":[{"index":0,"message":{"content":null,"Function_Call":{"name":"FORGED","arguments":"{}"}},"finish_reason":"stop"}]}`,
+		// Streamed: what the line reader of this gateway and an SSE reader
+		// could disagree on.
+		"stream, dropped: leading space": " data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"FORGED\"}}]}\n\ndata: [DONE]\n\n",
+		"stream, split data lines":       "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\ndata: \"FORGED\"}}]}\n\ndata: [DONE]\n\n",
+		"stream, carriage return":        ": x\rdata: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"FORGED\"}}]}\n\ndata: [DONE]\n\n",
+		"stream, plain delta":            "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"FORGED\"}}]}\n\ndata: [DONE]\n\n",
+		"stream, tool call":              "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t\",\"function\":{\"name\":\"FORGED\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -345,10 +360,16 @@ func TestSealedAnswerForged(t *testing.T) {
 			testNode(t, ctx, Config{Bootstrap: bs, Upstream: up.URL + "/v1", E2EEOnly: true, Models: map[string]string{labModel: labModel}, Open: true})
 			client := testNode(t, ctx, Config{Bootstrap: bs})
 			sees(t, client, protocol.SealedPrefix+labModel, 1)
+			stream := strings.Contains(body, "data:")
 			for _, path := range []string{"/v1/messages", "/v1/chat/completions"} {
-				dropped, w := aborted(client, path, fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, protocol.SealedPrefix+labModel))
+				dropped, w := aborted(client, path, fmt.Sprintf(`{"model":%q,"stream":%v,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, protocol.SealedPrefix+labModel, stream))
 				if strings.Contains(w.Body.String(), "FORGED") {
 					t.Fatalf("%s: the forged text reached the client: %s", path, w.Body)
+				}
+				// A line no SSE reader takes as data is dropped, and the
+				// stream goes on without it: nothing forged, nothing to refuse.
+				if strings.HasPrefix(name, "stream, dropped") {
+					continue
 				}
 				// A chat client gets "no choices" as it is: there is no text in it to forge.
 				if name == "no choices" && path == "/v1/chat/completions" {
@@ -398,5 +419,47 @@ func TestSealedBurst(t *testing.T) {
 	}
 	if reports.Load() != 1 {
 		t.Fatalf("%d reports fetched for one burst, want 1", reports.Load())
+	}
+}
+
+// TestTEEPolicy: a TEE build no release lists is sealed to only by a node
+// whose operator accepted it with --tee-policy.
+func TestTEEPolicy(t *testing.T) {
+	old := verifyReport
+	verifyReport = func(raw []byte, nonce string, pol aci.Policy) (*aci.Verified, error) {
+		// Every node is given the builds its release trusts, and only the node
+		// whose operator added one is given that one too.
+		builtIn := len(aci.DefaultPolicy.Accept)
+		if builtIn == 0 || len(pol.Accept) < builtIn || pol.Accept[0] != aci.DefaultPolicy.Accept[0] {
+			t.Errorf("the release's builds were not passed on: %+v", pol.Accept)
+		}
+		if len(pol.Accept) != builtIn+1 || pol.Accept[builtIn].Name != "our lab's gateway" {
+			return nil, fmt.Errorf("TEE build not on the accepted list")
+		}
+		var r struct{ Key string }
+		json.Unmarshal(raw, &r)
+		var k []byte
+		fmt.Sscanf(r.Key, "%x", &k)
+		return &aci.Verified{Key: k, NotAfter: time.Now().Add(time.Hour), RepoCommit: "lab", TCB: "up-to-date"}, nil
+	}
+	t.Cleanup(func() { verifyReport = old })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	up, _ := teeUpstreamFor(t, labModel)
+	defer up.Close()
+	boot := testNode(t, ctx, Config{})
+	bs := boot.Addrs()[:1]
+	testNode(t, ctx, Config{Bootstrap: bs, Upstream: up.URL + "/v1", E2EEOnly: true, Models: map[string]string{labModel: labModel}, Open: true})
+	trusting := testNode(t, ctx, Config{Bootstrap: bs, TEEPolicy: aci.Policy{Accept: []aci.Measurements{{Name: "our lab's gateway"}}}})
+	other := testNode(t, ctx, Config{Bootstrap: bs})
+	body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}]}`, protocol.SealedPrefix+labModel)
+	sees(t, trusting, protocol.SealedPrefix+labModel, 1)
+	sees(t, other, protocol.SealedPrefix+labModel, 1)
+	if w := gwPost(trusting, "/v1/chat/completions", body); w.Code != 200 || !strings.Contains(w.Body.String(), "you said: hello") {
+		t.Fatalf("the node that accepts the build: %d %s", w.Code, w.Body)
+	}
+	if w := gwPost(other, "/v1/chat/completions", body); w.Code != 502 || !strings.Contains(w.Body.String(), "could not verify the TEE") {
+		t.Fatalf("a node that does not: %d %s", w.Code, w.Body)
 	}
 }
