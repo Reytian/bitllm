@@ -119,20 +119,23 @@ func TestShareStateKept(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "share.json")
 	start := time.Unix(1_800_000_000, 0)
 	s := openShare(path, start)
-	s.served("p1", 40, 10, 20)
-	s.served("p2", 40, 10, 20)
-	s.served("p2", 0, 0, 0) // no answer went out
+	t.Cleanup(func() { s.save.Close() })
+	held := s.current()
+	s.served(held, "p1", 40, 10, 20)
+	s.served(held, "p2", 40, 10, 20)
+	s.served(held, "p2", 0, 0, 0) // no answer went out
 	s.save.Flush()
 
 	s = openShare(path, start.Add(time.Hour))
 	if off, open, _ := s.snapshot(); off || open.Start != start.Unix() || open.Jobs != 2 || len(open.Peers) != 2 {
 		t.Fatalf("after a restart while on: off=%v %+v", off, open)
 	}
+	held = s.current()
 	changed, closed := s.set(false, start.Add(2*time.Hour))
 	if !changed || closed.End != start.Add(2*time.Hour).Unix() || closed.Jobs != 2 || closed.Credits != 40 {
 		t.Fatalf("off: %v %+v", changed, closed)
 	}
-	s.served("p3", 4, 1, 2) // it was running when "off" came
+	s.served(held, "p3", 4, 1, 2) // it was running when "off" came
 	s.save.Flush()
 
 	s = openShare(path, start.Add(3*time.Hour))
@@ -149,14 +152,32 @@ func TestShareStateKept(t *testing.T) {
 	}
 }
 
+// TestShareHeldSession: a job running when sharing is turned off still counts
+// in the ended session even if sharing is turned on again before it finishes.
+func TestShareHeldSession(t *testing.T) {
+	start := time.Unix(1_800_000_000, 0)
+	s := openShare(filepath.Join(t.TempDir(), "share.json"), start)
+	t.Cleanup(func() { s.save.Close() })
+	held := s.current()
+	s.set(false, start.Add(time.Hour))
+	s.set(true, start.Add(2*time.Hour))
+	s.served(held, "p1", 4, 1, 2)
+	_, open, last := s.snapshot()
+	if last == nil || last.Jobs != 1 || last.Credits != 2 || open == nil || open.Jobs != 0 {
+		t.Fatalf("job finished after on again: open=%+v last=%+v", open, last)
+	}
+}
+
 // TestShareSessionBounded: a session lists at most maxSharePeers nodes, and
 // still counts the jobs of the others.
 func TestShareSessionBounded(t *testing.T) {
 	s := openShare(filepath.Join(t.TempDir(), "share.json"), time.Now())
+	t.Cleanup(func() { s.save.Close() })
+	held := s.current()
 	for i := range maxSharePeers + 5 {
-		s.served(fmt.Sprintf("p%d", i), 4, 1, 2)
+		s.served(held, fmt.Sprintf("p%d", i), 4, 1, 2)
 	}
-	s.served("p0", 4, 1, 2) // a listed node goes on counting
+	s.served(held, "p0", 4, 1, 2) // a listed node goes on counting
 	_, open, _ := s.snapshot()
 	if len(open.Peers) != maxSharePeers || open.Unlisted != 5 || open.Jobs != maxSharePeers+6 || open.Peers["p0"] != 4 {
 		t.Fatalf("peers=%d unlisted=%d jobs=%d p0=%d", len(open.Peers), open.Unlisted, open.Jobs, open.Peers["p0"])

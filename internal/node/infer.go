@@ -727,7 +727,9 @@ func (n *Node) handleInfer(s network.Stream) {
 	}
 	// The operator turned sharing off (share.go): peers that still have this
 	// node from an earlier announce learn it here, before any slot or quota.
-	if n.share.isOff() {
+	// Holding the session keeps a job that finishes after "off" in it.
+	sess := n.share.current()
+	if sess == nil {
 		refuse(503, msgSharingOff)
 		return
 	}
@@ -934,7 +936,7 @@ func (n *Node) handleInfer(s network.Stream) {
 	}
 	n.ledger.Served(remote, m.credits())
 	prompt, completion := m.tokens()
-	n.share.served(remote.String(), prompt, completion, m.credits())
+	n.share.served(sess, remote.String(), prompt, completion, m.credits())
 	if req.Job != "" {
 		n.receipts.Served(req.Job, remote, meta.Model, prompt, completion, m.sum(), m.credits())
 	}

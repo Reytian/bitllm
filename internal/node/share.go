@@ -97,16 +97,28 @@ func openShare(path string, now time.Time) *shareSwitch {
 
 func (s *shareSwitch) isOff() bool { return s.off.Load() }
 
-// served counts a job this node finished for peer. One that finishes while
-// sharing is off began before "off", so it counts in the session "off" closed.
-func (s *shareSwitch) served(peer string, prompt, completion, credits int64) {
+// current returns the open session, or nil while sharing is off. A job holds
+// it while it runs, so one that finishes after "off" and even after a later
+// "on" still counts in the session it started in.
+func (s *shareSwitch) current() *shareSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st.Session
+}
+
+// served counts a job this node finished for peer in sess, the session held
+// from when the job started. A nil sess counts in the open session, or in the
+// last closed one while sharing is off.
+func (s *shareSwitch) served(sess *shareSession, peer string, prompt, completion, credits int64) {
 	if prompt+completion <= 0 && credits <= 0 {
 		return // no answer went out
 	}
 	s.mu.Lock()
-	sess := s.st.Session
 	if sess == nil {
-		sess = s.st.Last
+		sess = s.st.Session
+		if sess == nil {
+			sess = s.st.Last
+		}
 	}
 	if sess != nil {
 		sess.Jobs++
