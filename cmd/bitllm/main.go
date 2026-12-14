@@ -330,8 +330,10 @@ func main() {
 	flag.Int64Var(&cfg.FreeDaily, "free-daily", 0, "credits each member may use per UTC day on this server; contributors are exempt (default 0: no limit)")
 	flag.Int64Var(&cfg.NewDaily, "new-daily", 0, "credits an uninvited node first seen here less than a day ago may use per UTC day, in place of --free-daily (0: off)")
 	flag.BoolVar(&cfg.OpenDailyHard, "open-daily-hard", false, "with --open: once --open-daily is spent, refuse uninvited nodes until 00:00 UTC rather than serve them when idle")
+	flag.BoolVar(&cfg.SpareOverQuota, "spare-over-quota", false, "serve a node past its daily quota on spare slots instead of refusing it: it yields to anyone waiting, so the quota only bites when others want the server (not for throttled or probation nodes)")
 	flag.StringVar(&cfg.QuotaNote, "quota-note", "", "a sentence added to quota refusals, e.g. where to get more")
 	teePolicy := flag.String("tee-policy", "", "JSON file of TEE builds to accept beside the ones this release trusts, for sealed (tee/) models served from a TEE no release lists: {\"accept\":[{\"name\",\"mrtd\",\"rtmr1\",\"rtmr2\",\"compose_hash\"}]}. Your prompts are sealed to any build in it, so add one only after reading what it runs")
+	flag.BoolVar(&cfg.TEEPolicy.ReviewedOnly, "tee-reviewed-only", false, "seal tee/ requests only to TEE builds a bitllm release has reviewed (or --tee-policy lists), not to a newer build its operator has published on chain since: safer, but a tee/ model stops working whenever its operator rolls out a build until you update")
 	flag.BoolVar(&cfg.E2EEOnly, "e2ee-only", false, "the upstream is an Attested Confidential Inference gateway (a TEE): announce its models as sealed (clients list them as tee/<model>), serve only chat requests sealed to it end to end, and relay its attestation reports")
 	flag.Var(&weights, "weights", "model=HASH: state which weights your server loads for a shared model, as printed by `bitllm hash-model DIR` (repeatable). Announced as your claim; clients skip a server whose claim differs from the network's record")
 	flag.BoolVar(&cfg.Audit, "audit", false, "spot-check the peers that answer you: now and then send one a canary request and have another node score the answer; a peer that keeps failing is not used for that model for 24 h (GET /audits shows the results)")
@@ -366,7 +368,10 @@ func main() {
 			f.Close()
 		}
 		if err == nil {
-			cfg.TEEPolicy, err = aci.ParsePolicy(b)
+			var p aci.Policy
+			if p, err = aci.ParsePolicy(b); err == nil {
+				cfg.TEEPolicy.Accept = p.Accept
+			}
 		}
 		if err != nil {
 			log.Fatalf("--tee-policy %s: %v", *teePolicy, err)
