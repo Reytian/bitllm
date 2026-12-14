@@ -428,6 +428,9 @@ func (n *Node) sendUpstream(ctx context.Context, path string, body map[string]an
 		// The model name is part of what each sealed field is bound to.
 		return nil, false, &peerError{status: 500, msg: fmt.Sprintf("this server renames %q, so sealed requests for it cannot open; its owner must share it under its own name", model)}
 	}
+	if left := n.upstreamCooling(up, time.Now()); left > 0 {
+		return nil, false, upBusy(left)
+	}
 	body["model"] = up
 	stream, _ := body["stream"].(bool)
 	if sealedUnchanged(sealed) {
@@ -507,6 +510,10 @@ func (n *Node) postUpstream(ctx context.Context, path string, body map[string]an
 	if resp.StatusCode != 200 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
+		if resp.StatusCode == 429 {
+			model, _ := body["model"].(string)
+			return nil, n.coolUpstream(model, string(msg), resp.Header, time.Now())
+		}
 		return nil, &peerError{status: resp.StatusCode, msg: string(msg)}
 	}
 	return resp, nil
@@ -770,6 +777,14 @@ func (n *Node) handleInfer(s network.Stream) {
 	}
 	if !n.cfg.E2EEOnly {
 		sealed = nil // our server does not open sealed requests; pass nothing on
+	}
+	if sealed == nil {
+		if k := n.markerHit(req.Body); k != "" {
+			n.denyForMarker(remote, k)
+			n.refused.deny.Add(1)
+			reply(403, msgDenied)
+			return
+		}
 	}
 	if sealedUnchanged(sealed) && n.cfg.MaxTokens > 0 {
 		// Said now, before the request waits for a slot: a client that does

@@ -91,6 +91,7 @@ type Config struct {
 	NewDaily         int64                  // with --open: credits a node first seen here less than a day ago may use per UTC day (0: FreeDaily)
 	QuotaNote        string                 // appended to the quota refusal, e.g. where to buy more
 	OpenDailyHard    bool                   // with --open: once --open-daily is spent, refuse uninvited nodes rather than serve them when idle
+	SpareOverQuota   bool                   // a peer past its daily quota is served on spare slots (the throttled lane) instead of refused
 	E2EEOnly         bool                   // serve only requests sealed to the upstream's TEE (ACI E2EE v2 or v2.1), and serve its attestation
 	TEEPolicy        aci.Policy             // TEE builds this node accepts beside the ones the release trusts (--tee-policy)
 	Roots            []string               // accounts at the top of the invite tree; none = membership off
@@ -187,6 +188,7 @@ type Node struct {
 	openInflight atomic.Int32                      // slots held by uninvited nodes on an open server
 	imgMu        sync.Mutex
 	imgLimit     map[string]int // upstream model -> most images its server takes, learned from a refusal
+	upCool       upCooldown     // upstream models at their API's rate limit, held off until it resets
 	audits       *audits        // nil without --audit
 	peerMem      peerMemory     // how peers have done per model, for candidates
 
@@ -210,6 +212,7 @@ type Node struct {
 	refused          refusals     // why this server refused requests, for /status
 	attributionMu    sync.Mutex   // serializes appends to and rotation of attribution.jsonl
 	denyFile         denyFile     // deny.txt, reread when it changes
+	markers          denyMarkers  // deny-markers.txt, reread when it changes
 	throttleFile     throttleFile // throttle.txt, reread when it changes
 	rep              reputation   // firstseen.json: probation and graduation
 
@@ -379,6 +382,7 @@ func New(ctx context.Context, cfg Config) (*Node, error) {
 	if n.limits != nil {
 		opts = append(opts, n.limits.options()...)
 	}
+	opts = append(opts, libp2p.ConnectionGater(denyGater{n}))
 	if len(cfg.Listen) > 0 {
 		opts = append(opts, libp2p.ListenAddrStrings(cfg.Listen...))
 	} else {
