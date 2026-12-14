@@ -424,3 +424,43 @@ func err2entry(t *testing.T, raw []byte, nonce string, at time.Time) string {
 	}
 	return entry
 }
+
+// TestVerifyDstack0515Report checks the build tee.redpill.ai moved to on
+// 2026-12-01 (private-ai-gateway 65ee9f2 on dstack-0.5.15) against the default
+// policy, from a report saved that day.
+func TestVerifyDstack0515Report(t *testing.T) {
+	raw, err := os.ReadFile("testdata/redpill-attestation-0515.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, _ := os.ReadFile("testdata/redpill-attestation-0515.nonce")
+	ts, _ := os.ReadFile("testdata/redpill-attestation-0515.time")
+	sec, _ := strconv.ParseInt(strings.TrimSpace(string(ts)), 10, 64)
+	v, err := Verify(raw, strings.TrimSpace(string(nonce)), time.Unix(sec, 0), DefaultPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.ComposeHash != "e5b009c0d5c3dd7bb543d890b935463f49d892deadc6bda341c80ba9e1ae2e08" || !strings.HasPrefix(v.RepoCommit, "65ee9f2") {
+		t.Fatalf("unexpected build: commit %s compose %s", v.RepoCommit, v.ComposeHash)
+	}
+}
+
+// TestVerifyGateway9bbd127Report checks the build tee.redpill.ai moved to on
+// 2026-12-02 (private-ai-gateway 9bbd127, same dstack-0.5.15 image) against the
+// default policy, from a report saved 2026-12-04.
+func TestVerifyGateway9bbd127Report(t *testing.T) {
+	raw, err := os.ReadFile("testdata/redpill-attestation-9bbd127.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, _ := os.ReadFile("testdata/redpill-attestation-9bbd127.nonce")
+	ts, _ := os.ReadFile("testdata/redpill-attestation-9bbd127.time")
+	sec, _ := strconv.ParseInt(strings.TrimSpace(string(ts)), 10, 64)
+	v, err := Verify(raw, strings.TrimSpace(string(nonce)), time.Unix(sec, 0), DefaultPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.ComposeHash != "e9d893dc8e30a91fab7bda1563419301fe625b85309f34c1ee4363c100c99ace" || !strings.HasPrefix(v.RepoCommit, "9bbd127") {
+		t.Fatalf("unexpected build: commit %s compose %s", v.RepoCommit, v.ComposeHash)
+	}
+}
